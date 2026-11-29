@@ -125,7 +125,7 @@ class TestCrossModuleEndpoints:
         assert data["ok"] is True
 
     def test_closure_prerequisites(self):
-        resp = client.get("/api/cross/closure-prerequisites")
+        resp = client.get("/api/cross/closure-prerequisites/1")
         assert resp.status_code == 200
         data = resp.json()
         assert "can_close" in data

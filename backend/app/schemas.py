@@ -29,3 +29,25 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+
+
+class ClosureReviewPayload(BaseModel):
+    """闭坑审核请求：可附前置核验回执编号。"""
+
+    receipt_id: int | None = None
+
+
+class EnvCorrectPayload(BaseModel):
+    """环评更正/归属补正请求：只传需要更正的字段。"""
+
+    影响因子: str | None = None
+    监测频率: str | None = None
+    达标状况: str | None = None
+    治理措施: str | None = None
+    备注说明: str | None = None
+    mine_id: int | None = None
+    reason: str | None = None
+    corrected_by: str | None = None
+
+    def changes(self) -> dict[str, Any]:
+        return self.model_dump(exclude={"reason", "corrected_by"}, exclude_none=True)

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import threading
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -324,26 +325,40 @@ def accident_to_hazard(accident_id: int) -> dict[str, Any]:
     return {"ok": True, "message": f"已自动生成隐患整改 {new_id}", "hazard": hazard}
 
 
-def check_closure_prerequisites() -> dict[str, Any]:
-    """闭坑审查前置条件检查。"""
-    # 1) 所有隐患整改必须已完成
+def check_closure_prerequisites(mine_id: int) -> dict[str, Any]:
+    """闭坑审查前置条件检查（分矿）。
+
+    隐患、事故、环评均按矿山归属核验，不再把不同矿山的记录混在一起：
+    一矿存在未达标环评时，不再挡下另一矿的闭坑审核入口。
+    """
+    mine_id = _as_mine_id(mine_id)
+    mine = store.find("mine_register", mine_id) if mine_id is not None else None
+    if mine is None:
+        return {
+            "ok": False,
+            "message": f"矿山 {mine_id} 不存在",
+            "mine_id": mine_id,
+            "can_close": False,
+            "blockers": [f"矿山 {mine_id} 不存在"],
+        }
+
+    # 1) 本矿隐患整改必须已完成
     open_hazards = [
         row for row in store.rows("hazard_rectify")
-        if row.get("status") in ("草稿", "待确认")
+        if _as_mine_id(row.get("mine_id")) == mine_id
+        and row.get("status") in ("草稿", "待确认")
     ]
 
-    # 2) 检查是否有未处理事故
+    # 2) 本矿是否有未处理事故
     open_accidents = [
         row for row in store.rows("accident_log")
-        if row.get("status") not in ("已确认", "已撤回")
+        if _as_mine_id(row.get("mine_id")) == mine_id
+        and row.get("status") not in ("已确认", "已撤回")
     ]
 
-    # 3) 环评记录是否全部达标
-    env_records = store.rows("env_impact")
-    env_failures = [
-        row for row in env_records
-        if str(row.get("达标状况", "")) != "达标"
-    ]
+    # 3) 本矿环评记录是否全部达标（与环境影响模块共用同一份分矿证据）
+    evidence = mine_env_evidence(mine_id)
+    env_failures = evidence["non_compliant_records"]
 
     can_close = len(open_hazards) == 0 and len(open_accidents) == 0 and len(env_failures) == 0
 
@@ -356,36 +371,453 @@ def check_closure_prerequisites() -> dict[str, Any]:
         blockers.append(f"有 {len(env_failures)} 条环评不达标")
 
     return {
+        "ok": True,
+        "mine_id": mine_id,
+        "mine_name": mine.get("矿山名称"),
         "can_close": can_close,
         "blockers": blockers,
         "open_hazards": len(open_hazards),
         "open_accidents": len(open_accidents),
         "env_failures": len(env_failures),
+        "env_evidence": evidence,
+        "unattributed_env": len(evidence["unattributed"]),
     }
 
 
 # ===========================================================================
-# Cross-module flow 9: 环境影响 → 闭坑审查
+# Cross-module flow 9: 环境影响 → 闭坑审查（分矿达标核验）
 # ===========================================================================
 
-def env_for_closure(mine_id: int) -> dict[str, Any]:
-    """获取指定矿山的环评汇总数据，供闭坑审查使用。"""
-    env_rows = store.rows("env_impact")
-    mine_env = [
-        row for row in env_rows
-        if row.get("mine_id") == mine_id
-    ]
-    compliant = [row for row in mine_env if str(row.get("达标状况", "")) == "达标"]
-    non_compliant = [row for row in mine_env if str(row.get("达标状况", "")) != "达标"]
+# 环评证据锁：审核与更正互斥，保证一笔审核只用一轮证据计算达标数和原因，
+# 环评更正与审核并发时不会算出一半新一半旧的混杂结果。
+ENV_EVIDENCE_LOCK = threading.RLock()
 
+# 内部台账表（下划线前缀，不参与业务模块统计）
+RECEIPT_TABLE = "_closure_receipts"          # 前置核验/闭坑审核回执
+CORRECTION_TABLE = "_env_corrections"        # 环境补正清单
+CORRECTION_LOG_TABLE = "_env_correction_log"  # 环评更正日志
+RECEIPT_SCHEMA = "closure-receipt/v1"
+
+
+def _as_mine_id(value: Any) -> int | None:
+    """把归属字段归一成 int；缺失或无法识别时返回 None。"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _next_id(rows: list[dict[str, Any]]) -> int:
+    return max((int(row.get("id", 0)) for row in rows), default=0) + 1
+
+
+def _mine_name(mine_id: int | None) -> str:
+    mine = store.find("mine_register", mine_id) if mine_id is not None else None
+    return str(mine.get("矿山名称")) if mine else f"矿山{mine_id}"
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _project_env_record(row: dict[str, Any]) -> dict[str, Any]:
+    """把环评记录投影成证据快照，后续更正不会串改已留存的证据。"""
     return {
-        "ok": True,
+        "id": row.get("id"),
+        "登记编号": row.get("登记编号"),
+        "影响因子": row.get("影响因子"),
+        "监测频率": row.get("监测频率"),
+        "达标状况": row.get("达标状况"),
+        "治理措施": row.get("治理措施"),
+        "负责人": row.get("负责人"),
+        "生效版本": row.get("生效版本"),
+        "status": row.get("status"),
+        "mine_id": _as_mine_id(row.get("mine_id")),
+    }
+
+
+def mine_env_evidence(mine_id: int) -> dict[str, Any]:
+    """分矿环评达标证据：闭坑审查与环境影响两处共用同一份证据。
+
+    只统计本矿已确认的环评记录；草稿/待确认/已撤回不作为达标证据。
+    缺少归属（或归属矿山不存在）的记录不计入任何矿山，单独列出以便回查补正。
+    """
+    mine_id = _as_mine_id(mine_id)
+    rows = [_project_env_record(row) for row in list(store.rows("env_impact"))]
+    mine_rows = [row for row in rows if row["mine_id"] == mine_id]
+    confirmed = [row for row in mine_rows if row.get("status") == "已确认"]
+    compliant = [
+        row for row in confirmed
+        if str(row.get("达标状况") or "").strip() == "达标"
+    ]
+    non_compliant = [
+        row for row in confirmed
+        if str(row.get("达标状况") or "").strip() != "达标"
+    ]
+    excluded = [row for row in mine_rows if row.get("status") != "已确认"]
+    unattributed = [
+        row for row in rows
+        if row["mine_id"] is None
+        or store.find("mine_register", row["mine_id"]) is None
+    ]
+    return {
         "mine_id": mine_id,
-        "total": len(mine_env),
+        "mine_name": _mine_name(mine_id),
+        "total": len(confirmed),
         "compliant": len(compliant),
         "non_compliant": len(non_compliant),
         "can_proceed": len(non_compliant) == 0,
-        "records": mine_env,
+        "records": confirmed,
+        "non_compliant_records": non_compliant,
+        "excluded_records": excluded,
+        "unattributed": unattributed,
+        "snapshot_at": _now(),
+    }
+
+
+def env_for_closure(mine_id: int) -> dict[str, Any]:
+    """指定矿山的环评达标汇总：与闭坑审核使用同一份分矿证据。"""
+    evidence = mine_env_evidence(mine_id)
+    return {
+        "ok": True,
+        "mine_id": evidence["mine_id"],
+        "mine_name": evidence["mine_name"],
+        "total": evidence["total"],
+        "compliant": evidence["compliant"],
+        "non_compliant": evidence["non_compliant"],
+        "can_proceed": evidence["can_proceed"],
+        "records": evidence["records"],
+        "non_compliant_records": evidence["non_compliant_records"],
+        "unattributed": evidence["unattributed"],
+        "snapshot_at": evidence["snapshot_at"],
+    }
+
+
+def submit_closure_prereq_receipt(mine_id: int) -> dict[str, Any]:
+    """审核员提交闭坑前置核验回执：分矿核验并留存当时的环评材料。"""
+    with ENV_EVIDENCE_LOCK:
+        check = check_closure_prerequisites(mine_id)
+        if not check.get("ok"):
+            return check
+        receipts = store.rows(RECEIPT_TABLE)
+        receipt = {
+            "id": _next_id(receipts),
+            "schema": RECEIPT_SCHEMA,
+            "kind": "前置核验",
+            "mine_id": check["mine_id"],
+            "mine_name": check["mine_name"],
+            "closure_id": None,
+            "can_close": check["can_close"],
+            "can_proceed": check["env_evidence"]["can_proceed"],
+            "blockers": check["blockers"],
+            "reasons": check["blockers"],
+            "evidence": check["env_evidence"],
+            "created_at": _now(),
+        }
+        receipts.append(receipt)
+    return {
+        "ok": True,
+        "message": f"{check['mine_name']}前置核验回执已提交（回执#{receipt['id']}）",
+        "receipt": receipt,
+    }
+
+
+def audit_closure(closure_id: int, receipt_id: int | None = None) -> dict[str, Any]:
+    """闭坑审核：按分矿环评达标核验实际放行或打回，并留存审核回执。
+
+    - 回执归属校验：提交的前置核验回执必须属于本矿，拿他矿的回执一律退回；
+    - 一轮证据：达标数与打回原因由同一次证据快照计算，更正并发不混杂；
+    - 打回结果同步环境补正清单，环境负责人据此重新提交原记录。
+    """
+    closure = store.find("closure_audit", closure_id)
+    if closure is None:
+        return {"ok": False, "message": f"闭坑方案 {closure_id} 不存在或已归档"}
+    if closure.get("status") == "已撤回":
+        return {"ok": False, "message": f"闭坑方案 {closure_id} 已撤回，不能审核"}
+    mine_id = _as_mine_id(closure.get("mine_id"))
+    if mine_id is None:
+        return {"ok": False, "message": f"闭坑方案 {closure_id} 缺少矿山归属，无法审核"}
+    mine_name = _mine_name(mine_id)
+
+    prereq = None
+    if receipt_id is not None:
+        prereq = next(
+            (r for r in store.rows(RECEIPT_TABLE) if int(r.get("id", 0)) == receipt_id),
+            None,
+        )
+        if prereq is None:
+            return {"ok": False, "message": f"前置核验回执 {receipt_id} 不存在"}
+        if _as_mine_id(prereq.get("mine_id")) != mine_id:
+            return {
+                "ok": False,
+                "message": (
+                    f"前置核验回执#{receipt_id}属于{prereq.get('mine_name')}，"
+                    f"与本闭坑方案所属{mine_name}不符，退回"
+                ),
+                "entry": closure,
+            }
+
+    with ENV_EVIDENCE_LOCK:
+        evidence = mine_env_evidence(mine_id)  # 一轮证据，全笔审核共用
+        failures = evidence["non_compliant_records"]
+        reasons = [
+            f"{rec.get('影响因子')}（{rec.get('登记编号')}）达标状况为「{rec.get('达标状况')}」"
+            for rec in failures
+        ]
+        can_proceed = evidence["can_proceed"]
+        if can_proceed:
+            closure["status"] = "已确认"
+            closure["pending"] = True
+            closure["abnormal"] = False
+            decision = "放行"
+            message = (
+                f"闭坑方案已审核闭坑：{mine_name}分矿环评核验 "
+                f"{evidence['compliant']}/{evidence['total']} 达标"
+            )
+        else:
+            closure["status"] = "草稿"
+            closure["pending"] = True
+            closure["abnormal"] = True
+            decision = "打回"
+            message = (
+                f"闭坑审核打回：{mine_name}有 {len(failures)} 条环评未达标"
+                f"（{'；'.join(reasons)}），已同步环境补正清单"
+            )
+        receipts = store.rows(RECEIPT_TABLE)
+        receipt = {
+            "id": _next_id(receipts),
+            "schema": RECEIPT_SCHEMA,
+            "kind": "闭坑审核",
+            "mine_id": mine_id,
+            "mine_name": mine_name,
+            "closure_id": closure_id,
+            "prereq_receipt_id": prereq.get("id") if prereq else None,
+            "decision": decision,
+            "can_proceed": can_proceed,
+            "reasons": reasons,
+            "evidence": evidence,
+            "created_at": _now(),
+        }
+        receipts.append(receipt)
+        if not can_proceed:
+            _sync_env_corrections(evidence, receipt)
+    return {
+        "ok": can_proceed,
+        "message": message,
+        "entry": closure,
+        "receipt": receipt,
+        "evidence": evidence,
+    }
+
+
+def _sync_env_corrections(evidence: dict[str, Any], receipt: dict[str, Any]) -> None:
+    """闭坑审核打回时，把本矿未达标环评记录同步到环境补正清单。"""
+    corrections = store.rows(CORRECTION_TABLE)
+    now = _now()
+    for rec in evidence["non_compliant_records"]:
+        reason = f"闭坑审核打回（回执#{receipt['id']}）：达标状况「{rec.get('达标状况')}」"
+        # 该记录此刻未达标，历史补正项必然仍未解决，直接更新而非重复登记
+        existing = next(
+            (c for c in corrections if c.get("env_id") == rec.get("id")),
+            None,
+        )
+        if existing is not None:
+            existing.update({
+                "receipt_id": receipt["id"],
+                "reason": reason,
+                "resolved": False,
+                "updated_at": now,
+            })
+            continue
+        corrections.append({
+            "id": _next_id(corrections),
+            "env_id": rec.get("id"),
+            "mine_id": evidence["mine_id"],
+            "mine_name": evidence["mine_name"],
+            "影响因子": rec.get("影响因子"),
+            "登记编号": rec.get("登记编号"),
+            "负责人": rec.get("负责人"),
+            "reason": reason,
+            "source": "closure_audit",
+            "receipt_id": receipt["id"],
+            "resolved": False,
+            "created_at": now,
+            "resolved_at": None,
+        })
+
+
+def env_correction_list(mine_id: int | None = None) -> dict[str, Any]:
+    """环境补正清单：审核打回同步的补正项 + 缺少归属待补正的记录。
+
+    补正项状态按原记录现时结果派生：原记录重新提交并确认达标后自动销号。
+    """
+    mine_id = _as_mine_id(mine_id) if mine_id is not None else None
+    items: list[dict[str, Any]] = []
+    for entry in store.rows(CORRECTION_TABLE):
+        env = store.find("env_impact", int(entry.get("env_id", 0) or 0))
+        resolved = bool(
+            env is not None
+            and env.get("status") == "已确认"
+            and str(env.get("达标状况") or "").strip() == "达标"
+        )
+        item = dict(entry)
+        item["resolved"] = resolved
+        item["现时达标状况"] = env.get("达标状况") if env else None
+        item["现时状态"] = env.get("status") if env else None
+        if resolved and not item.get("resolved_at"):
+            item["resolved_at"] = _now()
+        if mine_id is None or _as_mine_id(item.get("mine_id")) == mine_id:
+            items.append(item)
+    return {
+        "ok": True,
+        "mine_id": mine_id,
+        "items": items,
+        "pending": sum(1 for item in items if not item["resolved"]),
+        "unattributed": unattributed_env_records(),
+    }
+
+
+def unattributed_env_records() -> list[dict[str, Any]]:
+    """缺少矿山归属（或归属矿山不存在）的环评记录，供回查补正。"""
+    result: list[dict[str, Any]] = []
+    for row in store.rows("env_impact"):
+        mid = _as_mine_id(row.get("mine_id"))
+        if mid is None or store.find("mine_register", mid) is None:
+            result.append({
+                "id": row.get("id"),
+                "登记编号": row.get("登记编号"),
+                "影响因子": row.get("影响因子"),
+                "达标状况": row.get("达标状况"),
+                "负责人": row.get("负责人"),
+                "status": row.get("status"),
+                "mine_id": row.get("mine_id"),
+                "reason": "缺少矿山归属" if mid is None else f"归属矿山 {mid} 不存在",
+            })
+    return result
+
+
+def correct_env_record(
+    env_id: int,
+    changes: dict[str, Any],
+    reason: str = "",
+    corrected_by: str | None = None,
+) -> dict[str, Any]:
+    """环评更正/归属补正：更正原记录并写更正日志，环境负责人据此重新提交。
+
+    更正只改原记录，历史审核回执仍保留当时的环评材料；
+    更正生效后的新审查核对现时结果。
+    """
+    env = store.find("env_impact", env_id)
+    if env is None:
+        return {"ok": False, "message": f"环评记录 {env_id} 不存在或已归档"}
+    allowed = ("影响因子", "监测频率", "达标状况", "治理措施", "备注说明")
+    with ENV_EVIDENCE_LOCK:
+        log_changes: list[dict[str, Any]] = []
+        for field in allowed:
+            if field in changes and changes[field] is not None:
+                new_value = str(changes[field]).strip()
+                if new_value and new_value != str(env.get(field) or ""):
+                    log_changes.append({"field": field, "old": env.get(field), "new": new_value})
+                    env[field] = new_value
+        if "mine_id" in changes and changes["mine_id"] is not None:
+            new_mine = _as_mine_id(changes["mine_id"])
+            if new_mine is None or store.find("mine_register", new_mine) is None:
+                return {"ok": False, "message": f"归属矿山 {changes['mine_id']} 不存在，补正被退回"}
+            if new_mine != _as_mine_id(env.get("mine_id")):
+                log_changes.append({"field": "mine_id", "old": env.get("mine_id"), "new": new_mine})
+                env["mine_id"] = new_mine
+        if not log_changes:
+            return {"ok": False, "message": "没有需要更正的内容"}
+        env["生效版本"] = _bump_version(env.get("生效版本"))
+        if any(c["field"] == "达标状况" for c in log_changes) and env.get("status") == "已确认":
+            env["abnormal"] = str(env.get("达标状况") or "").strip() != "达标"
+        logs = store.rows(CORRECTION_LOG_TABLE)
+        log = {
+            "id": _next_id(logs),
+            "env_id": env_id,
+            "mine_id": _as_mine_id(env.get("mine_id")),
+            "reason": reason or "环评更正",
+            "corrected_by": corrected_by or env.get("负责人"),
+            "changes": log_changes,
+            "corrected_at": _now(),
+        }
+        logs.append(log)
+    return {
+        "ok": True,
+        "message": f"环评记录 {env_id} 已更正并重新提交（{len(log_changes)} 项变更）",
+        "entry": env,
+        "correction": log,
+    }
+
+
+def _bump_version(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.startswith("v"):
+        head, _, suffix = text[1:].partition(".")
+        if head.isdigit() and suffix.isdigit():
+            return f"v{head}.{int(suffix) + 1}"
+    return f"{text or 'v1'}-c1"
+
+
+def list_closure_receipts(mine_id: int | None = None) -> dict[str, Any]:
+    """核验/审核回执列表，可按矿山过滤。"""
+    mine_id = _as_mine_id(mine_id) if mine_id is not None else None
+    items: list[dict[str, Any]] = []
+    for receipt in store.rows(RECEIPT_TABLE):
+        if mine_id is not None and _as_mine_id(receipt.get("mine_id")) != mine_id:
+            continue
+        evidence = receipt.get("evidence") or {}
+        items.append({
+            "id": receipt.get("id"),
+            "kind": receipt.get("kind"),
+            "mine_id": receipt.get("mine_id"),
+            "mine_name": receipt.get("mine_name"),
+            "closure_id": receipt.get("closure_id"),
+            "decision": receipt.get("decision"),
+            "can_proceed": receipt.get("can_proceed"),
+            "non_compliant": evidence.get("non_compliant"),
+            "created_at": receipt.get("created_at"),
+        })
+    return {"ok": True, "items": items, "total": len(items)}
+
+
+def verify_closure_receipt(receipt_id: int) -> dict[str, Any]:
+    """核对审核/核验回执：用回执留存的当时环评材料重算结论，并对照现时结果。
+
+    历史回执按当时的材料核对，不受后续更正影响；现时结果单独返回供对照。
+    """
+    receipt = next(
+        (r for r in store.rows(RECEIPT_TABLE) if int(r.get("id", 0)) == receipt_id),
+        None,
+    )
+    if receipt is None:
+        return {"ok": False, "message": f"回执 {receipt_id} 不存在"}
+    evidence = receipt.get("evidence") or {}
+    records = evidence.get("records", [])
+    non_compliant = [
+        rec for rec in records
+        if str(rec.get("达标状况") or "").strip() != "达标"
+    ]
+    recomputed_can_proceed = len(non_compliant) == 0
+    consistent = (
+        recomputed_can_proceed == bool(receipt.get("can_proceed"))
+        and len(non_compliant) == int(evidence.get("non_compliant", -1))
+        and len(records) == int(evidence.get("total", -2))
+    )
+    current = mine_env_evidence(receipt.get("mine_id"))
+    return {
+        "ok": True,
+        "receipt_id": receipt_id,
+        "kind": receipt.get("kind"),
+        "mine_id": receipt.get("mine_id"),
+        "mine_name": receipt.get("mine_name"),
+        "closure_id": receipt.get("closure_id"),
+        "decision": receipt.get("decision"),
+        "consistent": consistent,
+        "message": "回执与当时环评材料核对一致" if consistent else "回执与当时环评材料不符",
+        "evidence_at_review": evidence,
+        "current_evidence": current,
+        "verified_at": _now(),
     }
 
 
@@ -523,7 +955,19 @@ def cross_module_dashboard() -> dict[str, Any]:
     gas_alerts = check_gas_thresholds()
     expiring_licenses = check_license_expiry()
     overdue_rectify = check_rectify_overdue()
-    closure_status = check_closure_prerequisites()
+
+    # 闭坑前置核验按矿山分别统计，不再把各矿环评混在一起
+    closure_mine_ids = sorted({
+        mid for mid in (_as_mine_id(row.get("mine_id")) for row in store.rows("closure_audit"))
+        if mid is not None
+    })
+    per_mine = [check_closure_prerequisites(mid) for mid in closure_mine_ids]
+    closure_ready = bool(per_mine) and all(item["can_close"] for item in per_mine)
+    closure_blockers = [
+        f"{item['mine_name']}：{blocker}"
+        for item in per_mine
+        for blocker in item["blockers"]
+    ]
 
     return {
         "gas_alerts": len(gas_alerts),
@@ -542,8 +986,8 @@ def cross_module_dashboard() -> dict[str, Any]:
             {"id": r["id"], "desc": r.get("隐患描述"), "days_overdue": r.get("days_overdue")}
             for r in overdue_rectify
         ],
-        "closure_ready": closure_status["can_close"],
-        "closure_blockers": closure_status["blockers"],
+        "closure_ready": closure_ready,
+        "closure_blockers": closure_blockers,
     }
 
 

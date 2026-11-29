@@ -6,6 +6,14 @@ from typing import Any
 from app.store import store
 
 
+def _coerce_link_id(value: Any) -> Any:
+    """关联字段（如 mine_id）尽量归一成 int，保证跨模块按归属匹配。"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return value
+
+
 class BaseModuleService:
     MODULE = ""
     ENTITY = ""
@@ -53,6 +61,10 @@ class BaseModuleService:
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
+        # 保留关联归属字段（如 mine_id），避免登记时丢掉跨模块归属
+        for key, value in values.items():
+            if key.endswith("_id") and key not in entry and str(value or "").strip():
+                entry[key] = _coerce_link_id(value)
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False

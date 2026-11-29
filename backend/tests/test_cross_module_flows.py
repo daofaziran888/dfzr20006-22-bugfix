@@ -310,18 +310,22 @@ class TestFlow8AccidentToHazardToClosure:
         assert result["ok"] is False
 
     def test_closure_prerequisites_check(self):
-        """闭坑审查前置条件检查。"""
+        """闭坑审查前置条件检查（分矿）。"""
         _reload_store()
-        status = br.check_closure_prerequisites()
-        # 有隐患未完成(HAZA-0003待确认, HAZA-0004已确认但需验证)、事故未结案
+        status = br.check_closure_prerequisites(1)
+        # 西山有隐患未完成(HAZA-0003待确认, HAZA-0004待确认)、事故未结案
         assert status["can_close"] is False
         assert len(status["blockers"]) > 0
 
     def test_closure_blockers_identified(self):
-        """闭坑审查能识别具体障碍。"""
+        """闭坑审查能识别具体障碍，且按矿山归属统计。"""
         _reload_store()
-        status = br.check_closure_prerequisites()
+        status = br.check_closure_prerequisites(1)
         assert status["open_hazards"] > 0
+        # 青峰的环评不达标不再串到西山
+        assert status["env_failures"] == 0
+        status2 = br.check_closure_prerequisites(2)
+        assert status2["env_failures"] == 1
 
 
 # ===========================================================================

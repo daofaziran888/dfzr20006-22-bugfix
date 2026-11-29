@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Query
 
 from app import business_rules as br
-from app.schemas import ActionResult
+from app.schemas import ClosureReviewPayload, EnvCorrectPayload
 from app.store import store
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块流程"])
@@ -95,18 +95,66 @@ def accident_to_hazard(accident_id: int) -> dict:
     return br.accident_to_hazard(accident_id)
 
 
-@router.get("/closure-prerequisites")
-def closure_prerequisites() -> dict:
-    """闭坑审查前置条件检查。"""
-    return br.check_closure_prerequisites()
+@router.get("/closure-prerequisites/{mine_id}")
+def closure_prerequisites(mine_id: int) -> dict:
+    """闭坑审查前置条件检查（分矿核验，不再跨矿混算）。"""
+    return br.check_closure_prerequisites(mine_id)
+
+
+@router.post("/closure-prereq-receipt/{mine_id}")
+def closure_prereq_receipt(mine_id: int) -> dict:
+    """审核员提交闭坑前置核验回执。"""
+    return br.submit_closure_prereq_receipt(mine_id)
+
+
+@router.post("/closure-audit/{closure_id}/review")
+def closure_audit_review(closure_id: int, payload: ClosureReviewPayload | None = None) -> dict:
+    """闭坑审核：按分矿达标核验放行或打回，可附前置核验回执。"""
+    receipt_id = payload.receipt_id if payload else None
+    return br.audit_closure(closure_id, receipt_id=receipt_id)
+
+
+@router.get("/closure-receipts")
+def closure_receipts(mine_id: int | None = Query(default=None)) -> dict:
+    """核验/审核回执列表，可按矿山过滤。"""
+    return br.list_closure_receipts(mine_id)
+
+
+@router.get("/closure-receipts/{receipt_id}/verify")
+def closure_receipt_verify(receipt_id: int) -> dict:
+    """核对历史回执：按当时的环评材料重算，并对照现时结果。"""
+    return br.verify_closure_receipt(receipt_id)
 
 
 # ---- Flow 9: 环境影响 → 闭坑审查 ----
 
 @router.get("/env-for-closure/{mine_id}")
 def env_for_closure(mine_id: int) -> dict:
-    """获取指定矿山环评数据供闭坑审查。"""
+    """获取指定矿山环评数据供闭坑审查（与闭坑审核同一份分矿证据）。"""
     return br.env_for_closure(mine_id)
+
+
+@router.get("/env-corrections")
+def env_corrections(mine_id: int | None = Query(default=None)) -> dict:
+    """环境补正清单：审核打回同步的补正项与缺少归属的记录。"""
+    return br.env_correction_list(mine_id)
+
+
+@router.get("/env-impact-unattributed")
+def env_impact_unattributed() -> dict:
+    """缺少矿山归属的环评记录（回查）。"""
+    return {"ok": True, "items": br.unattributed_env_records()}
+
+
+@router.post("/env-impact-correct/{env_id}")
+def env_impact_correct(env_id: int, payload: EnvCorrectPayload) -> dict:
+    """环评更正/归属补正：更正原记录，环境负责人据此重新提交。"""
+    return br.correct_env_record(
+        env_id,
+        payload.changes(),
+        reason=payload.reason or "",
+        corrected_by=payload.corrected_by,
+    )
 
 
 # ---- Flow 10: 班前会管理 → 巡检计划 ----
